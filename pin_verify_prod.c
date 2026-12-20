@@ -25,7 +25,7 @@
 
 /* ---------------------- Configuration: edit these ---------------------- */
 
-#define OUTPUT_JSON_PATH   "C:\\Users\\yassi\\Documents\\TeleticProjects\\ThalesReaderCnep\\pinStatus\\emv_status.json"
+#define OUTPUT_JSON_PATH   "D:\\CLIENT"
 #define READER_NAME_HINT   "CT7"            /* substring to pick the reader */
 #define LIVRET_AID_HEX     "A000000520"      /* the only application read */
 #define PIN_MIN_DIGITS     4
@@ -34,7 +34,17 @@
 
 /* ------------------------------------------------------------------------ */
 
-#define VERIFY_PIN_DIRECT_IOCTL 0x00312110UL
+/* The control code for FEATURE_VERIFY_PIN_DIRECT is assigned by the
+ * reader's driver and can differ between machines, even with the same
+ * reader model — it is NOT safe to hardcode. What IS fixed by the PC/SC
+ * Part 10 spec is the control code used to ASK the driver for its feature
+ * list (CM_IOCTL_GET_FEATURE_REQUEST). So every session queries the
+ * driver for the real VERIFY_PIN_DIRECT code instead of assuming one. */
+/* SCARD_CTL_CODE is already defined correctly by winscard.h/winsmcrd.h;
+ * reuse it rather than redefine it. */
+#define CM_IOCTL_GET_FEATURE_REQUEST SCARD_CTL_CODE(3400)
+#define FEATURE_VERIFY_PIN_DIRECT 0x06
+
 #define MAX_RECORDS 16
 #define MAX_RECORD_LEN 260
 
@@ -144,6 +154,30 @@ static LONG transmit(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
     *out_len = total - 2;
     memcpy(out, total_buf, *out_len);
     return SCARD_S_SUCCESS;
+}
+
+/* Asks the reader's driver which control code to use for
+ * FEATURE_VERIFY_PIN_DIRECT on THIS machine. Returns 0 if the reader
+ * doesn't support it at all. */
+static DWORD discover_verify_pin_ioctl(SCARDHANDLE hCard) {
+    unsigned char buf[256];
+    DWORD len = 0;
+    LONG rc = SCardControl(hCard, CM_IOCTL_GET_FEATURE_REQUEST, NULL, 0,
+                            buf, sizeof(buf), &len);
+    if (rc != SCARD_S_SUCCESS) return 0;
+
+    size_t i = 0;
+    while (i + 1 < len) {
+        unsigned char tag = buf[i];
+        unsigned char tlen = buf[i + 1];
+        if (tlen != 4 || i + 2 + tlen > len) break;
+        if (tag == FEATURE_VERIFY_PIN_DIRECT) {
+            return ((DWORD)buf[i + 2] << 24) | ((DWORD)buf[i + 3] << 16)
+                 | ((DWORD)buf[i + 4] << 8) | (DWORD)buf[i + 5];
+        }
+        i += 2 + tlen;
+    }
+    return 0;
 }
 
 static int select_app(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
@@ -515,10 +549,19 @@ static void process_card(SCARDHANDLE hCard, DWORD protocol, int reader_detected,
         return;
     }
 
+    DWORD verify_ioctl = discover_verify_pin_ioctl(hCard);
+    if (verify_ioctl == 0) {
+        /* This reader/driver doesn't expose secure PIN entry at all. */
+        s.state_code = 10; s.state_label = "Erreur de lecture";
+        s.cam_status = NULL; s.pin_ok = 0; s.note = "Erreur de lecture carte";
+        write_status(&s);
+        return;
+    }
+
     unsigned char payload[64];
     size_t payload_len = build_verify_payload(payload, PIN_MIN_DIGITS, PIN_MAX_DIGITS);
     unsigned char resp[32]; DWORD resp_len = sizeof(resp);
-    LONG rc = SCardControl(hCard, VERIFY_PIN_DIRECT_IOCTL, payload, (DWORD)payload_len,
+    LONG rc = SCardControl(hCard, verify_ioctl, payload, (DWORD)payload_len,
                             resp, sizeof(resp), &resp_len);
 
     if (rc != SCARD_S_SUCCESS || resp_len < 2) {

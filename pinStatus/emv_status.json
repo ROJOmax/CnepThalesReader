@@ -1,0 +1,16 @@
+{
+  "generated_at": "2026-12-20T09:23:15",
+  "application_dir": "C:\\Users\\yassi\\Documents\\TeleticProjects\\ThalesReaderCnep",
+  "reader_detected": true,
+  "reader_name": "Gemalto IDBridge CT7xx 0",
+  "card_connected": false,
+  "state_code": 4,
+  "state_label": "Carte retirée du lecteur",
+  "cam_status": null,
+  "pin_ok": false,
+  "tlv_hex": "",
+  "expiry_date_raw": "",
+  "expiry_date_iso": "",
+  "pan": "",
+  "note": "Carte retirée du lecteur"
+}

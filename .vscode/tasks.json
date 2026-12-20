@@ -1,0 +1,10 @@
+{
+  "version": "2.0.0",
+  "tasks": [{
+    "label": "build",
+    "type": "shell",
+    "command": "C:\\winlibs-x86_64-posix-seh-gcc-13.2.0-mingw-w64msvcrt-11.0.1-r6\\mingw64\\bin\\gcc.exe",
+    "args": ["-g", "-O0", "-o", "pin_verify_prod.exe", "pin_verify_prod.c", "-lwinscard"],
+    "group": { "kind": "build", "isDefault": true }
+  }]
+}

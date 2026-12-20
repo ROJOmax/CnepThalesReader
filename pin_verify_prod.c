@@ -582,26 +582,35 @@ int main(void) {
     fprintf(stderr, "Started. application_dir = %s\n", g_application_dir);
     fflush(stderr);
 
-    SCARDCONTEXT hContext;
-    LONG ctx_rc = SCardEstablishContext(SCARD_SCOPE_USER, NULL, NULL, &hContext);
-    fprintf(stderr, "SCardEstablishContext returned 0x%08lX\n", (unsigned long)ctx_rc);
-    fflush(stderr);
-    if (ctx_rc != SCARD_S_SUCCESS)
-        return 1;
-
     for (;;) {
-        char readers[1024]; DWORD readers_len = sizeof(readers);
+        SCARDCONTEXT hContext = 0;
+        LONG ctx_rc = SCardEstablishContext(SCARD_SCOPE_USER, NULL, NULL, &hContext);
+        fprintf(stderr, "SCardEstablishContext returned 0x%08lX\n", (unsigned long)ctx_rc);
+        fflush(stderr);
+        if (ctx_rc != SCARD_S_SUCCESS) {
+            Sleep(RECONNECT_DELAY_MS);
+            continue;
+        }
+
         char reader_name[64] = "";
         while (reader_name[0] == 0) {
-            readers_len = sizeof(readers);
-            if (SCardListReadersA(hContext, NULL, readers, &readers_len) == SCARD_S_SUCCESS) {
+            char readers[1024];
+            DWORD readers_len = sizeof(readers);
+            LONG list_rc = SCardListReadersA(hContext, NULL, readers, &readers_len);
+            if (list_rc == SCARD_S_SUCCESS) {
                 for (char *p = readers; *p; p += strlen(p) + 1) {
                     if (strstr(p, READER_NAME_HINT)) {
                         strncpy(reader_name, p, sizeof(reader_name) - 1);
+                        reader_name[sizeof(reader_name) - 1] = 0;
                         break;
                     }
                 }
+            } else if (list_rc == SCARD_E_NO_READERS_AVAILABLE ||
+                       list_rc == SCARD_E_SERVICE_STOPPED ||
+                       list_rc == SCARD_E_INVALID_HANDLE) {
+                break;
             }
+
             if (reader_name[0] == 0) {
                 fprintf(stderr, "Reader containing \"%s\" not found yet, retrying...\n",
                         READER_NAME_HINT);
@@ -609,6 +618,15 @@ int main(void) {
                 Sleep(RECONNECT_DELAY_MS);
             }
         }
+
+        if (reader_name[0] == 0) {
+            SCardReleaseContext(hContext);
+            Sleep(RECONNECT_DELAY_MS);
+            continue;
+        }
+
+        /* Allow USB/PC/SC enumeration to settle after plug/replug. */
+        Sleep(500);
         fprintf(stderr, "Using reader: %s\n", reader_name);
         fflush(stderr);
 
@@ -622,15 +640,28 @@ int main(void) {
 
         while (!reader_lost) {
             LONG rc = SCardGetStatusChange(hContext, INFINITE, &state, 1);
-            if (rc != SCARD_S_SUCCESS) { reader_lost = 1; break; }
+            if (rc != SCARD_S_SUCCESS) {
+                fprintf(stderr, "SCardGetStatusChange failed (0x%08lX), resetting context...\n",
+                        (unsigned long)rc);
+                fflush(stderr);
+                reader_lost = 1;
+                break;
+            }
 
-            if (state.dwEventState & SCARD_STATE_UNKNOWN) { reader_lost = 1; break; }
+            if (state.dwEventState & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE)) {
+                fprintf(stderr, "Reader state lost (0x%08lX), resetting context...\n",
+                        (unsigned long)state.dwEventState);
+                fflush(stderr);
+                reader_lost = 1;
+                break;
+            }
 
             int now_present = (state.dwEventState & SCARD_STATE_PRESENT) != 0;
 
             if (now_present && !card_present) {
                 card_present = 1;
-                SCARDHANDLE hCard; DWORD protocol;
+                SCARDHANDLE hCard = 0;
+                DWORD protocol = 0;
                 rc = SCardConnect(hContext, reader_name, SCARD_SHARE_SHARED,
                                    SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &hCard, &protocol);
                 if (rc == SCARD_S_SUCCESS) {
@@ -646,6 +677,7 @@ int main(void) {
                     s.state_code = 10; s.state_label = "Erreur de lecture";
                     s.cam_status = NULL; s.pin_ok = 0;
                     s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
+                    s.tlv_hex[0] = 0;
                     s.note = "Erreur de lecture carte";
                     write_status(&s);
                 }
@@ -656,8 +688,10 @@ int main(void) {
 
             state.dwCurrentState = state.dwEventState;
         }
+
+        SCardReleaseContext(hContext);
+        Sleep(RECONNECT_DELAY_MS);
     }
 
-    SCardReleaseContext(hContext);
     return 0;
 }

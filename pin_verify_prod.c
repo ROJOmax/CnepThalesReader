@@ -25,13 +25,16 @@
 
 /* ---------------------- Configuration: edit these ---------------------- */
 
-#define OUTPUT_DIR_PATH  "D:\\CLIENT"
-#define OUTPUT_JSON_PATH "D:\\CLIENT\\pin_status.json"
-#define READER_NAME_HINT   "CT7"            /* substring to pick the reader */
-#define LIVRET_AID_HEX     "A000000520"      /* the only application read */
-#define PIN_MIN_DIGITS     4
-#define PIN_MAX_DIGITS     4                 /* LIVRET EPARGNE PIN is 4 digits */
-#define RECONNECT_DELAY_MS 2000               /* retry delay when reader is gone */
+#define OUTPUT_DIR_PATH      "C:\\Users\\yassi\\Desktop\\aniskabab"
+#define OUTPUT_JSON_PATH     "C:\\Users\\yassi\\Desktop\\aniskabab\\pin_status.json"
+// #define OUTPUT_DIR_PATH  "D:\\CLIENT"
+// #define OUTPUT_JSON_PATH "D:\\CLIENT\\pin_status.json"
+#define READER_NAME_HINT     "CT7"            /* substring to pick the reader */
+#define LIVRET_AID_HEX       "A000000520"     /* the only application read */
+#define PIN_MIN_DIGITS       4
+#define PIN_MAX_DIGITS       4                /* LIVRET EPARGNE PIN is 4 digits */
+#define RECONNECT_DELAY_MS   2000             /* retry delay when reader is gone */
+#define CARD_WAIT_TIMEOUT_MS 30000            /* timeout waiting for a card (ms) */
 
 /* ------------------------------------------------------------------------ */
 
@@ -41,6 +44,7 @@
 #define MAX_RECORDS 16
 #define MAX_RECORD_LEN 260
 #define TLV_HEX_CAP 4096
+#define READER_NAME_CAP 128
 
 typedef struct { unsigned char data[MAX_RECORD_LEN]; size_t len; } record_t;
 
@@ -223,18 +227,21 @@ static DWORD discover_verify_pin_ioctl(SCARDHANDLE hCard) {
     return 0;
 }
 
-static int select_app(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
-                       const unsigned char *aid, size_t aid_len,
-                       unsigned char *fci, size_t *fci_len) {
+static LONG select_app(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
+                        const unsigned char *aid, size_t aid_len,
+                        unsigned char *fci, size_t *fci_len,
+                        unsigned char *sw1_out, unsigned char *sw2_out) {
     unsigned char cmd[32];
     size_t n = 0;
     cmd[n++] = 0x00; cmd[n++] = 0xA4; cmd[n++] = 0x04; cmd[n++] = 0x00;
     cmd[n++] = (unsigned char)aid_len;
     memcpy(cmd + n, aid, aid_len); n += aid_len;
     cmd[n++] = 0x00;
-    unsigned char sw1, sw2;
+    unsigned char sw1 = 0, sw2 = 0;
     LONG rc = transmit(hCard, pci, cmd, n, fci, fci_len, &sw1, &sw2);
-    return rc == SCARD_S_SUCCESS && sw1 == 0x90 && sw2 == 0x00;
+    if (sw1_out) *sw1_out = sw1;
+    if (sw2_out) *sw2_out = sw2;
+    return rc;
 }
 
 /* ============================== GPO / PDOL ============================== */
@@ -342,12 +349,14 @@ static int supports_plaintext_pin(record_t *recs, int n_recs) {
 
 typedef struct {
     int reader_detected;
-    char reader_name[64];
+    char reader_name[READER_NAME_CAP];
     int card_connected;
     int state_code;
     const char *state_label;
     const char *cam_status;
     int pin_ok;
+    int has_pin_retry_attempts;
+    int pin_retry_attempts;
     char tlv_hex[TLV_HEX_CAP];
     const char *expiry_date_raw;
     const char *expiry_date_iso;
@@ -373,7 +382,7 @@ static void write_status(const status_t *s) {
     struct tm tmv; localtime_s(&tmv, &t);
     strftime(now, sizeof(now), "%Y-%m-%dT%H:%M:%S", &tmv);
 
-    char esc_dir[MAX_PATH * 2], esc_reader[128], esc_note[256], esc_tlv[TLV_HEX_CAP * 2];
+    char esc_dir[MAX_PATH * 2], esc_reader[READER_NAME_CAP * 2], esc_note[256], esc_tlv[TLV_HEX_CAP * 2];
     json_escape(g_application_dir, esc_dir, sizeof(esc_dir));
     json_escape(s->reader_name, esc_reader, sizeof(esc_reader));
     json_escape(s->note, esc_note, sizeof(esc_note));
@@ -388,8 +397,8 @@ static void write_status(const status_t *s) {
         }
     }
 
-    char tmp_path[MAX_PATH + 16];
-    sprintf(tmp_path, "%s.tmp", OUTPUT_JSON_PATH);
+    char tmp_path[MAX_PATH + 32];
+    sprintf(tmp_path, "%s.%lu.tmp", OUTPUT_JSON_PATH, (unsigned long)GetCurrentProcessId());
     FILE *f = fopen(tmp_path, "w");
     if (!f) {
         perror("fopen tmp_path failed");
@@ -408,6 +417,10 @@ static void write_status(const status_t *s) {
     if (s->cam_status) fprintf(f, "  \"cam_status\": \"%s\",\n", s->cam_status);
     else fprintf(f, "  \"cam_status\": null,\n");
     fprintf(f, "  \"pin_ok\": %s,\n", s->pin_ok ? "true" : "false");
+    if (s->has_pin_retry_attempts)
+        fprintf(f, "  \"pin_retry_attemps\": %d,\n", s->pin_retry_attempts);
+    else
+        fprintf(f, "  \"pin_retry_attemps\": null,\n");
     fprintf(f, "  \"tlv_hex\": \"%s\",\n", esc_tlv);
     fprintf(f, "  \"expiry_date_raw\": \"%s\",\n", s->expiry_date_raw);
     fprintf(f, "  \"expiry_date_iso\": \"%s\",\n", s->expiry_date_iso);
@@ -416,14 +429,117 @@ static void write_status(const status_t *s) {
     fprintf(f, "}\n");
     fclose(f);
 
-    if (!MoveFileExA(tmp_path, OUTPUT_JSON_PATH, MOVEFILE_REPLACE_EXISTING)) {
+    int moved = 0;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (MoveFileExA(tmp_path, OUTPUT_JSON_PATH, MOVEFILE_REPLACE_EXISTING)) {
+            moved = 1;
+            break;
+        }
+        Sleep(50);
+    }
+    if (!moved) {
         fprintf(stderr, "MoveFileExA failed (%lu)\n", (unsigned long)GetLastError());
         fflush(stderr);
         DeleteFileA(tmp_path);
     }
 }
 
+static void write_reader_not_detected(void) {
+    status_t s; memset(&s, 0, sizeof(s));
+    s.reader_detected = 0;
+    s.card_connected = 0;
+    s.state_code = 1;
+    s.state_label = "Reader not detected";
+    s.cam_status = NULL;
+    s.pin_ok = 0;
+    s.has_pin_retry_attempts = 0;
+    s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
+    s.note = "Reader not detected";
+    write_status(&s);
+}
+
+static void write_reader_detected(const char *reader_name) {
+    status_t s; memset(&s, 0, sizeof(s));
+    s.reader_detected = 1;
+    strncpy(s.reader_name, reader_name, sizeof(s.reader_name) - 1);
+    s.card_connected = 0;
+    s.state_code = 2;
+    s.state_label = "Reader detected";
+    s.cam_status = NULL;
+    s.pin_ok = 0;
+    s.has_pin_retry_attempts = 0;
+    s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
+    s.note = "Reader detected, waiting for card";
+    write_status(&s);
+}
+
+static void write_card_timeout(const char *reader_name) {
+    status_t s; memset(&s, 0, sizeof(s));
+    s.reader_detected = 1;
+    strncpy(s.reader_name, reader_name, sizeof(s.reader_name) - 1);
+    s.card_connected = 0;
+    s.state_code = 5;
+    s.state_label = "Card timeout";
+    s.cam_status = NULL;
+    s.pin_ok = 0;
+    s.has_pin_retry_attempts = 0;
+    s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
+    s.note = "Timed out waiting for card";
+    write_status(&s);
+}
+
+static void write_read_error(int reader_detected, const char *reader_name) {
+    status_t s; memset(&s, 0, sizeof(s));
+    s.reader_detected = reader_detected;
+    strncpy(s.reader_name, reader_name, sizeof(s.reader_name) - 1);
+    s.card_connected = 1;
+    s.state_code = 10;
+    s.state_label = "Read error";
+    s.cam_status = NULL;
+    s.pin_ok = 0;
+    s.has_pin_retry_attempts = 0;
+    s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
+    s.note = "Card read error";
+    write_status(&s);
+}
+
+static void write_removed(int reader_detected, const char *reader_name) {
+    status_t s; memset(&s, 0, sizeof(s));
+    s.reader_detected = reader_detected;
+    strncpy(s.reader_name, reader_name, sizeof(s.reader_name) - 1);
+    s.card_connected = 0;
+    s.state_code = 4;
+    s.state_label = "Card removed from reader";
+    s.cam_status = NULL;
+    s.pin_ok = 0;
+    s.has_pin_retry_attempts = 0;
+    s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
+    s.note = "Card removed from reader";
+    write_status(&s);
+}
+
 /* ============================== Card processing ============================== */
+
+static int query_pin_tries(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
+                           int *tries_out, LONG *rc_out) {
+    unsigned char tc[261]; size_t tc_len = 0; unsigned char sw1t = 0, sw2t = 0;
+    unsigned char get_tries[] = { 0x80, 0xCA, 0x9F, 0x17, 0x00 };
+    LONG rc = transmit(hCard, pci, get_tries, 5, tc, &tc_len, &sw1t, &sw2t);
+    if (rc_out) *rc_out = rc;
+    if (rc != SCARD_S_SUCCESS || sw1t != 0x90 || sw2t != 0x00) return 0;
+
+    size_t vlen = 0;
+    const unsigned char *v = find_tag(tc, tc_len, 0x9F17, &vlen);
+    if (v && vlen >= 1) {
+        *tries_out = (int)v[0];
+        return 1;
+    }
+    if (tc_len >= 4) {
+        *tries_out = (int)tc[3];
+        return 1;
+    }
+    return 0;
+}
 
 static void process_card(SCARDHANDLE hCard, DWORD protocol, int reader_detected,
                           const char *reader_name) {
@@ -436,33 +552,31 @@ static void process_card(SCARDHANDLE hCard, DWORD protocol, int reader_detected,
 
     unsigned char aid[16];
     int aid_len = hex_to_bytes(LIVRET_AID_HEX, aid);
-    unsigned char fci[256]; size_t fci_len;
+    unsigned char fci[256]; size_t fci_len = 0;
+    unsigned char sw1 = 0, sw2 = 0;
 
-    if (!select_app(hCard, pci, aid, aid_len, fci, &fci_len)) {
-        s.state_code = 10; s.state_label = "Erreur de lecture";
-        s.cam_status = NULL; s.pin_ok = 0; s.note = "Erreur de lecture carte";
-        write_status(&s);
+    LONG rc = select_app(hCard, pci, aid, aid_len, fci, &fci_len, &sw1, &sw2);
+    if (rc == SCARD_W_REMOVED_CARD) return;
+    if (rc != SCARD_S_SUCCESS || sw1 != 0x90 || sw2 != 0x00) {
+        write_read_error(reader_detected, reader_name);
         return;
     }
 
     unsigned char gpo_cmd[140];
     size_t gpo_cmd_len = build_gpo(fci, fci_len, protocol, gpo_cmd);
-    unsigned char gpo[261]; size_t gpo_len; unsigned char sw1, sw2;
-    if (transmit(hCard, pci, gpo_cmd, gpo_cmd_len, gpo, &gpo_len, &sw1, &sw2) != SCARD_S_SUCCESS
-        || sw1 != 0x90 || sw2 != 0x00) {
-        s.state_code = 10; s.state_label = "Erreur de lecture";
-        s.cam_status = NULL; s.pin_ok = 0; s.note = "Erreur de lecture carte";
-        write_status(&s);
+    unsigned char gpo[261]; size_t gpo_len = 0;
+    rc = transmit(hCard, pci, gpo_cmd, gpo_cmd_len, gpo, &gpo_len, &sw1, &sw2);
+    if (rc == SCARD_W_REMOVED_CARD) return;
+    if (rc != SCARD_S_SUCCESS || sw1 != 0x90 || sw2 != 0x00) {
+        write_read_error(reader_detected, reader_name);
         return;
     }
 
-    size_t afl_len; const unsigned char *afl;
-    if (gpo[0] == 0x80) { afl = gpo + 4; afl_len = gpo_len - 4; }
+    size_t afl_len = 0; const unsigned char *afl = NULL;
+    if (gpo_len >= 4 && gpo[0] == 0x80) { afl = gpo + 4; afl_len = gpo_len - 4; }
     else afl = find_tag(gpo, gpo_len, 0x94, &afl_len);
-    if (!afl) {
-        s.state_code = 10; s.state_label = "Erreur de lecture";
-        s.cam_status = NULL; s.pin_ok = 0; s.note = "Erreur de lecture carte";
-        write_status(&s);
+    if (!afl || afl_len < 4) {
+        write_read_error(reader_detected, reader_name);
         return;
     }
 
@@ -471,21 +585,21 @@ static void process_card(SCARDHANDLE hCard, DWORD protocol, int reader_detected,
         unsigned char sfi = afl[i] >> 3;
         for (unsigned char rec = afl[i + 1]; rec <= afl[i + 2] && n_recs < MAX_RECORDS; rec++) {
             unsigned char cmd[5] = { 0x00, 0xB2, rec, (unsigned char)((sfi << 3) | 4), 0x00 };
-            unsigned char sw1r, sw2r;
-            if (transmit(hCard, pci, cmd, 5, recs[n_recs].data, &recs[n_recs].len,
-                         &sw1r, &sw2r) == SCARD_S_SUCCESS && sw1r == 0x90 && sw2r == 0x00)
+            unsigned char sw1r = 0, sw2r = 0;
+            LONG rrc = transmit(hCard, pci, cmd, 5, recs[n_recs].data, &recs[n_recs].len,
+                                &sw1r, &sw2r);
+            if (rrc == SCARD_W_REMOVED_CARD) return;
+            if (rrc == SCARD_S_SUCCESS && sw1r == 0x90 && sw2r == 0x00)
                 n_recs++;
         }
     }
 
-    collect_tlv_hex(recs, n_recs, s.tlv_hex, sizeof(s.tlv_hex));
-
     static char pan_buf[40], raw_buf[8], iso_buf[12];
     strcpy(pan_buf, ""); strcpy(raw_buf, ""); strcpy(iso_buf, "");
 
-    size_t vlen;
+    size_t vlen = 0;
     const unsigned char *v = find_tag_any(recs, n_recs, 0x5A, &vlen);
-    if (v) {
+    if (v && vlen <= 19) {
         char hex[41]; hex_string(v, vlen, hex);
         size_t n = strlen(hex);
         while (n > 0 && hex[n - 1] == 'F') n--;
@@ -501,69 +615,123 @@ static void process_card(SCARDHANDLE hCard, DWORD protocol, int reader_detected,
     s.cam_status = "ok";
 
     if (!supports_plaintext_pin(recs, n_recs)) {
-        s.state_code = 10; s.state_label = "Erreur de lecture";
-        s.cam_status = NULL; s.pin_ok = 0; s.note = "Erreur de lecture carte";
-        write_status(&s);
+        write_read_error(reader_detected, reader_name);
         return;
     }
 
-    unsigned char tc[261]; size_t tc_len; unsigned char sw1t, sw2t;
-    unsigned char get_tries[] = { 0x80, 0xCA, 0x9F, 0x17, 0x00 };
-    int tries_known = 0, tries_remaining = -1;
-    if (transmit(hCard, pci, get_tries, 5, tc, &tc_len, &sw1t, &sw2t) == SCARD_S_SUCCESS
-        && sw1t == 0x90 && sw2t == 0x00 && tc_len >= 4) {
-        tries_known = 1; tries_remaining = tc[3];
-    }
+    int tries_remaining = -1;
+    LONG tries_rc = SCARD_S_SUCCESS;
+    int tries_known = query_pin_tries(hCard, pci, &tries_remaining, &tries_rc);
+    if (tries_rc == SCARD_W_REMOVED_CARD) return;
 
     if (tries_known && tries_remaining == 0) {
-        s.state_code = 12; s.state_label = "PIN incorrect";
-        s.pin_ok = 0; s.note = "PIN incorrect";
+        s.state_code = 13;
+        s.state_label = "Card blocked";
+        s.pin_ok = 0;
+        s.has_pin_retry_attempts = 1;
+        s.pin_retry_attempts = 0;
+        s.tlv_hex[0] = 0;
+        s.note = "Card blocked: no PIN attempts left";
         write_status(&s);
         return;
     }
 
     DWORD verify_ioctl = discover_verify_pin_ioctl(hCard);
     if (verify_ioctl == 0) {
-        s.state_code = 10; s.state_label = "Erreur de lecture";
-        s.cam_status = NULL; s.pin_ok = 0; s.note = "Erreur de lecture carte";
-        write_status(&s);
+        write_read_error(reader_detected, reader_name);
         return;
     }
+
+    /* CNEP card read and data fetched; notify before waiting for PIN entry. */
+    s.state_code = 6;
+    s.state_label = "Card detected";
+    s.pin_ok = 0;
+    s.tlv_hex[0] = 0;
+    if (tries_known) {
+        s.has_pin_retry_attempts = 1;
+        s.pin_retry_attempts = tries_remaining;
+    } else {
+        s.has_pin_retry_attempts = 0;
+    }
+    s.note = "Card detected, waiting for PIN";
+    write_status(&s);
 
     unsigned char payload[64];
     size_t payload_len = build_verify_payload(payload, PIN_MIN_DIGITS, PIN_MAX_DIGITS);
     unsigned char resp[32]; DWORD resp_len = sizeof(resp);
-    LONG rc = SCardControl(hCard, verify_ioctl, payload, (DWORD)payload_len,
-                            resp, sizeof(resp), &resp_len);
+    rc = SCardControl(hCard, verify_ioctl, payload, (DWORD)payload_len,
+                      resp, sizeof(resp), &resp_len);
 
+    if (rc == SCARD_W_REMOVED_CARD) return;
     if (rc != SCARD_S_SUCCESS || resp_len < 2) {
-        s.state_code = 10; s.state_label = "Erreur de lecture";
-        s.cam_status = NULL; s.pin_ok = 0; s.note = "Erreur de lecture carte";
-        write_status(&s);
+        write_read_error(reader_detected, reader_name);
         return;
     }
 
     unsigned char psw1 = resp[resp_len - 2], psw2 = resp[resp_len - 1];
     if (psw1 == 0x90 && psw2 == 0x00) {
-        s.state_code = 3; s.state_label = "PIN v\xE9rifi\xE9";
-        s.pin_ok = 1; s.note = "Lecture automatique termin\xE9""e avec succ\xE8s";
-    } else {
-        s.state_code = 12; s.state_label = "PIN incorrect";
-        s.pin_ok = 0; s.note = "PIN incorrect";
-    }
-    write_status(&s);
-}
+        s.state_code = 3;
+        s.state_label = "PIN verified";
+        s.pin_ok = 1;
+        collect_tlv_hex(recs, n_recs, s.tlv_hex, sizeof(s.tlv_hex));
 
-static void write_removed(int reader_detected, const char *reader_name) {
-    status_t s; memset(&s, 0, sizeof(s));
-    s.reader_detected = reader_detected;
-    strncpy(s.reader_name, reader_name, sizeof(s.reader_name) - 1);
-    s.card_connected = 0;
-    s.state_code = 4; s.state_label = "Carte retir\xE9""e du lecteur";
-    s.cam_status = NULL; s.pin_ok = 0;
-    s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
-    s.note = "Carte retir\xE9""e du lecteur";
-    write_status(&s);
+        int post_tries = -1;
+        LONG post_rc = SCARD_S_SUCCESS;
+        if (query_pin_tries(hCard, pci, &post_tries, &post_rc)) {
+            s.has_pin_retry_attempts = 1;
+            s.pin_retry_attempts = post_tries;
+        } else if (tries_known) {
+            s.has_pin_retry_attempts = 1;
+            s.pin_retry_attempts = tries_remaining;
+        } else {
+            s.has_pin_retry_attempts = 0;
+        }
+        s.note = "Automatic reading completed successfully";
+        write_status(&s);
+    } else if (psw1 == 0x63 && (psw2 & 0xF0) == 0xC0) {
+        int left = (int)(psw2 & 0x0F);
+        s.pin_ok = 0;
+        s.tlv_hex[0] = 0;
+        s.has_pin_retry_attempts = 1;
+        s.pin_retry_attempts = left;
+        if (left == 0) {
+            s.state_code = 13;
+            s.state_label = "Card blocked";
+            s.note = "Card blocked: no PIN attempts left";
+        } else {
+            s.state_code = 12;
+            s.state_label = "Incorrect PIN";
+            s.note = "Incorrect PIN";
+        }
+        write_status(&s);
+    } else if ((psw1 == 0x69 && psw2 == 0x83) || (psw1 == 0x69 && psw2 == 0x84)) {
+        s.state_code = 13;
+        s.state_label = "Card blocked";
+        s.pin_ok = 0;
+        s.tlv_hex[0] = 0;
+        s.has_pin_retry_attempts = 1;
+        s.pin_retry_attempts = 0;
+        s.note = "Card blocked: no PIN attempts left";
+        write_status(&s);
+    } else if (psw1 == 0x64 && psw2 == 0x01) {
+        s.state_code = 14;
+        s.state_label = "PIN entry cancelled";
+        s.pin_ok = 0;
+        s.tlv_hex[0] = 0;
+        s.has_pin_retry_attempts = 0;
+        s.note = "Cancel button pressed on PIN pad";
+        write_status(&s);
+    } else if (psw1 == 0x64 && psw2 == 0x00) {
+        s.state_code = 14;
+        s.state_label = "PIN entry cancelled";
+        s.pin_ok = 0;
+        s.tlv_hex[0] = 0;
+        s.has_pin_retry_attempts = 0;
+        s.note = "PIN entry timed out on PIN pad";
+        write_status(&s);
+    } else {
+        write_read_error(reader_detected, reader_name);
+    }
 }
 
 /* ================================== Main ================================== */
@@ -582,17 +750,23 @@ int main(void) {
     fprintf(stderr, "Started. application_dir = %s\n", g_application_dir);
     fflush(stderr);
 
+    int reported_not_detected = 0;
+
     for (;;) {
         SCARDCONTEXT hContext = 0;
         LONG ctx_rc = SCardEstablishContext(SCARD_SCOPE_USER, NULL, NULL, &hContext);
         fprintf(stderr, "SCardEstablishContext returned 0x%08lX\n", (unsigned long)ctx_rc);
         fflush(stderr);
         if (ctx_rc != SCARD_S_SUCCESS) {
+            if (!reported_not_detected) {
+                write_reader_not_detected();
+                reported_not_detected = 1;
+            }
             Sleep(RECONNECT_DELAY_MS);
             continue;
         }
 
-        char reader_name[64] = "";
+        char reader_name[READER_NAME_CAP] = "";
         while (reader_name[0] == 0) {
             char readers[1024];
             DWORD readers_len = sizeof(readers);
@@ -608,10 +782,18 @@ int main(void) {
             } else if (list_rc == SCARD_E_NO_READERS_AVAILABLE ||
                        list_rc == SCARD_E_SERVICE_STOPPED ||
                        list_rc == SCARD_E_INVALID_HANDLE) {
+                if (!reported_not_detected) {
+                    write_reader_not_detected();
+                    reported_not_detected = 1;
+                }
                 break;
             }
 
             if (reader_name[0] == 0) {
+                if (!reported_not_detected) {
+                    write_reader_not_detected();
+                    reported_not_detected = 1;
+                }
                 fprintf(stderr, "Reader containing \"%s\" not found yet, retrying...\n",
                         READER_NAME_HINT);
                 fflush(stderr);
@@ -627,6 +809,7 @@ int main(void) {
 
         /* Allow USB/PC/SC enumeration to settle after plug/replug. */
         Sleep(500);
+        reported_not_detected = 0;
         fprintf(stderr, "Using reader: %s\n", reader_name);
         fflush(stderr);
 
@@ -637,13 +820,33 @@ int main(void) {
 
         int card_present = 0;
         int reader_lost = 0;
+        int reported_reader_ready = 0;
+        int in_card_timeout = 0;
 
         while (!reader_lost) {
-            LONG rc = SCardGetStatusChange(hContext, INFINITE, &state, 1);
+            DWORD wait_ms = (!reported_reader_ready) ? 0
+                            : (card_present ? INFINITE : CARD_WAIT_TIMEOUT_MS);
+            LONG rc = SCardGetStatusChange(hContext, wait_ms, &state, 1);
+
+            if (rc == SCARD_E_TIMEOUT) {
+                if (!card_present) {
+                    if (!in_card_timeout) {
+                        write_card_timeout(reader_name);
+                        in_card_timeout = 1;
+                    } else {
+                        write_reader_detected(reader_name);
+                        in_card_timeout = 0;
+                    }
+                }
+                continue;
+            }
+
             if (rc != SCARD_S_SUCCESS) {
                 fprintf(stderr, "SCardGetStatusChange failed (0x%08lX), resetting context...\n",
                         (unsigned long)rc);
                 fflush(stderr);
+                write_reader_not_detected();
+                reported_not_detected = 1;
                 reader_lost = 1;
                 break;
             }
@@ -652,6 +855,8 @@ int main(void) {
                 fprintf(stderr, "Reader state lost (0x%08lX), resetting context...\n",
                         (unsigned long)state.dwEventState);
                 fflush(stderr);
+                write_reader_not_detected();
+                reported_not_detected = 1;
                 reader_lost = 1;
                 break;
             }
@@ -660,30 +865,47 @@ int main(void) {
 
             if (now_present && !card_present) {
                 card_present = 1;
-                SCARDHANDLE hCard = 0;
-                DWORD protocol = 0;
-                rc = SCardConnect(hContext, reader_name, SCARD_SHARE_SHARED,
-                                   SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &hCard, &protocol);
-                if (rc == SCARD_S_SUCCESS) {
-                    SCardBeginTransaction(hCard);
-                    process_card(hCard, protocol, 1, reader_name);
-                    SCardEndTransaction(hCard, SCARD_LEAVE_CARD);
-                    SCardDisconnect(hCard, SCARD_LEAVE_CARD);
+                reported_reader_ready = 1;
+                in_card_timeout = 0;
+
+                if (state.dwEventState & SCARD_STATE_MUTE) {
+                    write_read_error(1, reader_name);
                 } else {
-                    status_t s; memset(&s, 0, sizeof(s));
-                    s.reader_detected = 1;
-                    strncpy(s.reader_name, reader_name, sizeof(s.reader_name) - 1);
-                    s.card_connected = 1;
-                    s.state_code = 10; s.state_label = "Erreur de lecture";
-                    s.cam_status = NULL; s.pin_ok = 0;
-                    s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
-                    s.tlv_hex[0] = 0;
-                    s.note = "Erreur de lecture carte";
-                    write_status(&s);
+                    SCARDHANDLE hCard = 0;
+                    DWORD protocol = 0;
+                    rc = SCardConnect(hContext, reader_name, SCARD_SHARE_SHARED,
+                                       SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &hCard, &protocol);
+                    if (rc == SCARD_S_SUCCESS) {
+                        LONG tx_rc = SCardBeginTransaction(hCard);
+                        if (tx_rc == SCARD_W_RESET_CARD) {
+                            LONG recon_rc = SCardReconnect(hCard, SCARD_SHARE_SHARED,
+                                                           SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,
+                                                           SCARD_LEAVE_CARD, &protocol);
+                            if (recon_rc == SCARD_S_SUCCESS)
+                                tx_rc = SCardBeginTransaction(hCard);
+                            else
+                                tx_rc = recon_rc;
+                        }
+
+                        if (tx_rc == SCARD_S_SUCCESS) {
+                            process_card(hCard, protocol, 1, reader_name);
+                            SCardEndTransaction(hCard, SCARD_LEAVE_CARD);
+                        } else if (tx_rc != SCARD_W_REMOVED_CARD) {
+                            write_read_error(1, reader_name);
+                        }
+                        SCardDisconnect(hCard, SCARD_LEAVE_CARD);
+                    } else if (rc != SCARD_W_REMOVED_CARD) {
+                        write_read_error(1, reader_name);
+                    }
                 }
             } else if (!now_present && card_present) {
                 card_present = 0;
+                in_card_timeout = 0;
                 write_removed(1, reader_name);
+            } else if (!now_present && !card_present && !reported_reader_ready) {
+                reported_reader_ready = 1;
+                in_card_timeout = 0;
+                write_reader_detected(reader_name);
             }
 
             state.dwCurrentState = state.dwEventState;

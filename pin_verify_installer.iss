@@ -12,7 +12,9 @@
 ; it automatically on install, and stops/removes it cleanly on uninstall.
 
 #define ServiceName "PinVerifyService"
-#define JsonOutputDir "C:\EMV\Wind\dist"
+#define JsonOutputDir "{commonappdata}\PinVerifyService"
+#define JsonFilePath "{commonappdata}\PinVerifyService\pin_status.json"
+#define RegSubKey "SOFTWARE\PinVerifyService"
 
 [Setup]
 AppName=Livret Epargne PIN Verification
@@ -20,6 +22,7 @@ AppVersion=1.0
 DefaultDirName={autopf}\PinVerifyService
 OutputDir=installer
 OutputBaseFilename=PinVerifyServiceSetup
+ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 DisableProgramGroupPage=yes
 Compression=lzma
@@ -30,10 +33,21 @@ Source: "pin_verify_prod.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "nssm-2.24\win64\nssm.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Dirs]
-; The program writes its status file here; create it if it doesn't exist.
-Name: "{#JsonOutputDir}"
+; The program writes its status file here; create it with read access for
+; standard users so non-admin consumer apps can read pin_status.json.
+Name: "{#JsonOutputDir}"; Permissions: users-readexec
+
+[Registry]
+; Publish the active JSON path so consumer apps can discover it without hardcoding.
+Root: HKLM; Subkey: "{#RegSubKey}"; ValueType: string; ValueName: "JsonPath"; ValueData: "{#JsonFilePath}"; Flags: uninsdeletekey
 
 [Run]
+; Lock down the install directory so only SYSTEM and Administrators can read or execute the service binaries.
+; Uses well-known SIDs (*S-1-5-18 = SYSTEM, *S-1-5-32-544 = Administrators) so it works on any Windows language.
+Filename: "{sys}\icacls.exe"; \
+    Parameters: """{app}"" /inheritance:r /grant:r ""*S-1-5-18:(OI)(CI)F"" /grant:r ""*S-1-5-32-544:(OI)(CI)F"""; \
+    Flags: runhidden waituntilterminated; StatusMsg: "Securing service directory..."
+
 ; If a previous install left the service behind, clear it first.
 ; Wrapped in cmd.exe so a "service not found" error here never aborts setup.
 Filename: "{sys}\cmd.exe"; \
@@ -54,6 +68,10 @@ Filename: "{app}\nssm.exe"; \
 
 Filename: "{app}\nssm.exe"; \
     Parameters: "set {#ServiceName} Start SERVICE_AUTO_START"; \
+    Flags: runhidden waituntilterminated
+
+Filename: "{app}\nssm.exe"; \
+    Parameters: "set {#ServiceName} DependOnService SCardSvr"; \
     Flags: runhidden waituntilterminated
 
 ; Restart the service automatically if it ever crashes (after a short delay).

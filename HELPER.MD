@@ -21,25 +21,16 @@ Reference for building, testing and packaging `pin_verify_prod.c` (unattended EM
 Priority order (highest wins):
 
 1. Command line: `--json-path "<path>"`
-2. INI file `pin_verify.ini` next to the exe
-3. Built-in default: `D:\CLIENT\pin_status.json`
+2. Windows Registry (64-bit view): `HKLM\SOFTWARE\PinVerifyService` → `JsonPath` (`REG_SZ` or `REG_EXPAND_SZ`)
+3. Built-in default: `%ProgramData%\PinVerifyService\pin_status.json` (typically `C:\ProgramData\PinVerifyService\pin_status.json`)
 
-### INI file
-
-```ini
-[Output]
-JsonPath=D:\CLIENT\pin_status.json
-```
-
-- No quotes and no doubled backslashes.
-- Relative paths (for example `data\pin_status.json`) resolve against the exe's folder.
-- Missing parent folders are created automatically.
+The Inno Setup installer (`pin_verify_installer.iss`) creates `%ProgramData%\PinVerifyService` with `users-read` permissions and writes `JsonPath` to `HKLM\SOFTWARE\PinVerifyService` so consumer apps can discover it automatically. Missing parent folders are created automatically at runtime.
 
 ### Rules for the path
 
-- Prefer a local path or a UNC path. Mapped drive letters (`D:`) may not exist for a service account.
-- The account running the service needs write access to the folder (create, write, rename).
-- The program writes `<path>.tmp` and renames it, so the temp file lives in the same folder.
+- Prefer a local path under `%ProgramData%` or a UNC path. Mapped drive letters (`D:`) may not exist for a service account.
+- The account running the service needs write access to the folder (create, write, rename), and consuming apps need read access.
+- The program writes `<path>.<pid>.tmp` and renames it atomically, so the temp file lives in the same folder.
 
 ---
 

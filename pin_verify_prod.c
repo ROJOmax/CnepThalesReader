@@ -20,17 +20,12 @@
 #include <time.h>
 #include <windows.h>
 #include <winscard.h>
+#include "sec_hardening.h"
 
-#pragma comment(lib, "winscard.lib")
+#pragma comment(lib, "advapi32.lib")
 
 /* ---------------------- Configuration: edit these ---------------------- */
 
-#define OUTPUT_DIR_PATH      "C:\\Users\\yassi\\Desktop\\aniskabab"
-#define OUTPUT_JSON_PATH     "C:\\Users\\yassi\\Desktop\\aniskabab\\pin_status.json"
-// #define OUTPUT_DIR_PATH  "D:\\CLIENT"
-// #define OUTPUT_JSON_PATH "D:\\CLIENT\\pin_status.json"
-#define READER_NAME_HINT     "CT7"            /* substring to pick the reader */
-#define LIVRET_AID_HEX       "A000000520"     /* the only application read */
 #define PIN_MIN_DIGITS       4
 #define PIN_MAX_DIGITS       4                /* LIVRET EPARGNE PIN is 4 digits */
 #define RECONNECT_DELAY_MS   2000             /* retry delay when reader is gone */
@@ -150,16 +145,6 @@ static void hex_string(const unsigned char *data, size_t len, char *out) {
     out[len * 2] = 0;
 }
 
-static int hex_to_bytes(const char *hex, unsigned char *out) {
-    size_t n = strlen(hex) / 2;
-    for (size_t i = 0; i < n; i++) {
-        unsigned int b;
-        sscanf(hex + i * 2, "%2x", &b);
-        out[i] = (unsigned char)b;
-    }
-    return (int)n;
-}
-
 /* ============================== APDU transmit ============================== */
 
 static LONG transmit(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
@@ -172,13 +157,13 @@ static LONG transmit(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
 
     unsigned char buf[2048];
     DWORD buflen = sizeof(buf);
-    LONG rc = SCardTransmit(hCard, pci, cmd, (DWORD)apdu_len, NULL, buf, &buflen);
+    LONG rc = g_scard.Transmit(hCard, pci, cmd, (DWORD)apdu_len, NULL, buf, &buflen);
     if (rc != SCARD_S_SUCCESS) return rc;
 
     if (buflen == 2 && buf[0] == 0x6C) {
         cmd[apdu_len - 1] = buf[1];
         buflen = sizeof(buf);
-        rc = SCardTransmit(hCard, pci, cmd, (DWORD)apdu_len, NULL, buf, &buflen);
+        rc = g_scard.Transmit(hCard, pci, cmd, (DWORD)apdu_len, NULL, buf, &buflen);
         if (rc != SCARD_S_SUCCESS) return rc;
     }
 
@@ -191,7 +176,7 @@ static LONG transmit(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
         total -= 2;
         unsigned char gr[5] = { 0x00, 0xC0, 0x00, 0x00, le };
         DWORD more_len = sizeof(buf);
-        rc = SCardTransmit(hCard, pci, gr, 5, NULL, buf, &more_len);
+        rc = g_scard.Transmit(hCard, pci, gr, 5, NULL, buf, &more_len);
         if (rc != SCARD_S_SUCCESS) return rc;
         if (total + more_len > sizeof(total_buf)) return -1;
         memcpy(total_buf + total, buf, more_len);
@@ -209,8 +194,8 @@ static LONG transmit(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
 static DWORD discover_verify_pin_ioctl(SCARDHANDLE hCard) {
     unsigned char buf[256];
     DWORD len = 0;
-    LONG rc = SCardControl(hCard, CM_IOCTL_GET_FEATURE_REQUEST, NULL, 0,
-                            buf, sizeof(buf), &len);
+    LONG rc = g_scard.Control(hCard, CM_IOCTL_GET_FEATURE_REQUEST, NULL, 0,
+                              buf, sizeof(buf), &len);
     if (rc != SCARD_S_SUCCESS) return 0;
 
     size_t i = 0;
@@ -309,9 +294,8 @@ static size_t build_gpo(const unsigned char *fci, size_t fci_len, DWORD protocol
 /* ============================ PIN verify structure ============================ */
 
 static size_t build_verify_payload(unsigned char *out, int min_digits, int max_digits) {
-    static const unsigned char apdu[] = {
-        0x00, 0x20, 0x00, 0x80, 0x08, 0x20, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-    };
+    unsigned char apdu[sizeof(OBF_APDU_VERIFY_PIN)];
+    sec_decode_bytes(OBF_APDU_VERIFY_PIN, sizeof(OBF_APDU_VERIFY_PIN), 0x93, apdu);
     size_t i = 0;
     out[i++] = 0x1E;
     out[i++] = 0x1E;
@@ -327,6 +311,7 @@ static size_t build_verify_payload(unsigned char *out, int min_digits, int max_d
     out[i++] = 0x00; out[i++] = 0x00; out[i++] = 0x00;
     out[i++] = (unsigned char)sizeof(apdu); out[i++] = 0; out[i++] = 0; out[i++] = 0;
     memcpy(out + i, apdu, sizeof(apdu));
+    sec_wipe(apdu, sizeof(apdu));
     i += sizeof(apdu);
     return i;
 }
@@ -365,6 +350,122 @@ typedef struct {
 } status_t;
 
 static char g_application_dir[MAX_PATH] = "";
+static char g_output_json_path[MAX_PATH] = "";
+
+static int ensure_parent_dirs(const char *file_path) {
+    char dir[MAX_PATH];
+    strncpy(dir, file_path, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = 0;
+
+    char *last_sep = strrchr(dir, '\\');
+    char *last_fwd = strrchr(dir, '/');
+    if (last_fwd && (!last_sep || last_fwd > last_sep)) last_sep = last_fwd;
+    if (!last_sep) return 1;
+    *last_sep = 0;
+    if (dir[0] == 0) return 1;
+
+    for (char *p = dir; *p; p++) {
+        if (*p == '/') *p = '\\';
+    }
+
+    size_t start = 0;
+    if (dir[0] == '\\' && dir[1] == '\\') {
+        /* UNC path \\server\share\... -> skip server and share */
+        char *s = strchr(dir + 2, '\\');
+        if (s) s = strchr(s + 1, '\\');
+        if (!s) return 1;
+        start = (size_t)(s - dir) + 1;
+    } else if (dir[0] && dir[1] == ':' && dir[2] == '\\') {
+        start = 3;
+    }
+
+    for (size_t i = start; dir[i]; i++) {
+        if (dir[i] == '\\') {
+            dir[i] = 0;
+            if (!CreateDirectoryA(dir, NULL)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_ALREADY_EXISTS) return 0;
+            }
+            dir[i] = '\\';
+        }
+    }
+    if (!CreateDirectoryA(dir, NULL)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) return 0;
+    }
+    return 1;
+}
+
+static int read_registry_json_path(char *out, size_t out_cap) {
+    char subkey[64];
+    char val_name[32];
+    sec_decode_str(OBF_REG_SUBKEY, sizeof(OBF_REG_SUBKEY), 0x5A, subkey, sizeof(subkey));
+    sec_decode_str(OBF_REG_VAL_JSON, sizeof(OBF_REG_VAL_JSON), 0x3C, val_name, sizeof(val_name));
+
+    HKEY hKey = NULL;
+    LONG rc = RegOpenKeyExA(HKEY_LOCAL_MACHINE, subkey, 0,
+                            KEY_READ | KEY_WOW64_64KEY, &hKey);
+    sec_wipe(subkey, sizeof(subkey));
+    if (rc != ERROR_SUCCESS) {
+        sec_wipe(val_name, sizeof(val_name));
+        return 0;
+    }
+
+    DWORD type = 0;
+    DWORD size = (DWORD)out_cap;
+    rc = RegQueryValueExA(hKey, val_name, NULL, &type, (LPBYTE)out, &size);
+    sec_wipe(val_name, sizeof(val_name));
+    RegCloseKey(hKey);
+
+    if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && out[0] != 0) {
+        out[out_cap - 1] = 0;
+        if (type == REG_EXPAND_SZ) {
+            char expanded[MAX_PATH];
+            DWORD n = ExpandEnvironmentStringsA(out, expanded, sizeof(expanded));
+            if (n > 0 && n <= sizeof(expanded)) {
+                strncpy(out, expanded, out_cap - 1);
+                out[out_cap - 1] = 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void resolve_output_json_path(int argc, char **argv) {
+    /* 1. Command-line override: --json-path "<path>" */
+    char arg_flag[32];
+    sec_decode_str(OBF_ARG_JSON_PATH, sizeof(OBF_ARG_JSON_PATH), 0x44, arg_flag, sizeof(arg_flag));
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], arg_flag) == 0 && argv[i + 1][0] != 0) {
+            sec_wipe(arg_flag, sizeof(arg_flag));
+            strncpy(g_output_json_path, argv[i + 1], sizeof(g_output_json_path) - 1);
+            g_output_json_path[sizeof(g_output_json_path) - 1] = 0;
+            return;
+        }
+    }
+    sec_wipe(arg_flag, sizeof(arg_flag));
+
+    /* 2. Machine-wide Registry key */
+    if (read_registry_json_path(g_output_json_path, sizeof(g_output_json_path))) {
+        return;
+    }
+
+    /* 3. Default under ProgramData */
+    char env_name[32], progdata[MAX_PATH], subdir[32], json_name[32];
+    sec_decode_str(OBF_ENV_PROGDATA, sizeof(OBF_ENV_PROGDATA), 0x63, env_name, sizeof(env_name));
+    DWORD len = GetEnvironmentVariableA(env_name, progdata, sizeof(progdata));
+    sec_wipe(env_name, sizeof(env_name));
+    if (len == 0 || len >= sizeof(progdata)) {
+        sec_decode_str(OBF_FALLBACK_PROGDATA, sizeof(OBF_FALLBACK_PROGDATA), 0x85, progdata, sizeof(progdata));
+    }
+    sec_decode_str(OBF_DEFAULT_SUBDIR, sizeof(OBF_DEFAULT_SUBDIR), 0x71, subdir, sizeof(subdir));
+    sec_decode_str(OBF_DEFAULT_JSON, sizeof(OBF_DEFAULT_JSON), 0x29, json_name, sizeof(json_name));
+    snprintf(g_output_json_path, sizeof(g_output_json_path), "%s\\%s\\%s",
+             progdata, subdir, json_name);
+    sec_wipe(subdir, sizeof(subdir));
+    sec_wipe(json_name, sizeof(json_name));
+}
 
 static void json_escape(const char *in, char *out, size_t outsz) {
     size_t j = 0;
@@ -388,21 +489,18 @@ static void write_status(const status_t *s) {
     json_escape(s->note, esc_note, sizeof(esc_note));
     json_escape(s->tlv_hex, esc_tlv, sizeof(esc_tlv));
 
-    if (!CreateDirectoryA(OUTPUT_DIR_PATH, NULL)) {
-        DWORD dir_err = GetLastError();
-        if (dir_err != ERROR_ALREADY_EXISTS) {
-            fprintf(stderr, "CreateDirectoryA failed (%lu)\n", (unsigned long)dir_err);
-            fflush(stderr);
-            return;
-        }
+    if (!ensure_parent_dirs(g_output_json_path)) {
+        DBG_LOG("ensure_parent_dirs failed for %s (%lu)\n",
+                g_output_json_path, (unsigned long)GetLastError());
+        return;
     }
 
     char tmp_path[MAX_PATH + 32];
-    sprintf(tmp_path, "%s.%lu.tmp", OUTPUT_JSON_PATH, (unsigned long)GetCurrentProcessId());
+    snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.tmp",
+             g_output_json_path, (unsigned long)GetCurrentProcessId());
     FILE *f = fopen(tmp_path, "w");
     if (!f) {
-        perror("fopen tmp_path failed");
-        fflush(stderr);
+        DBG_LOG("fopen tmp_path failed (%lu)\n", (unsigned long)GetLastError());
         return;
     }
 
@@ -431,15 +529,14 @@ static void write_status(const status_t *s) {
 
     int moved = 0;
     for (int attempt = 0; attempt < 5; attempt++) {
-        if (MoveFileExA(tmp_path, OUTPUT_JSON_PATH, MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileExA(tmp_path, g_output_json_path, MOVEFILE_REPLACE_EXISTING)) {
             moved = 1;
             break;
         }
         Sleep(50);
     }
     if (!moved) {
-        fprintf(stderr, "MoveFileExA failed (%lu)\n", (unsigned long)GetLastError());
-        fflush(stderr);
+        DBG_LOG("MoveFileExA failed (%lu)\n", (unsigned long)GetLastError());
         DeleteFileA(tmp_path);
     }
 }
@@ -523,8 +620,10 @@ static void write_removed(int reader_detected, const char *reader_name) {
 static int query_pin_tries(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
                            int *tries_out, LONG *rc_out) {
     unsigned char tc[261]; size_t tc_len = 0; unsigned char sw1t = 0, sw2t = 0;
-    unsigned char get_tries[] = { 0x80, 0xCA, 0x9F, 0x17, 0x00 };
-    LONG rc = transmit(hCard, pci, get_tries, 5, tc, &tc_len, &sw1t, &sw2t);
+    unsigned char get_tries[sizeof(OBF_APDU_GET_TRIES)];
+    sec_decode_bytes(OBF_APDU_GET_TRIES, sizeof(OBF_APDU_GET_TRIES), 0x67, get_tries);
+    LONG rc = transmit(hCard, pci, get_tries, sizeof(get_tries), tc, &tc_len, &sw1t, &sw2t);
+    sec_wipe(get_tries, sizeof(get_tries));
     if (rc_out) *rc_out = rc;
     if (rc != SCARD_S_SUCCESS || sw1t != 0x90 || sw2t != 0x00) return 0;
 
@@ -543,19 +642,21 @@ static int query_pin_tries(SCARDHANDLE hCard, const SCARD_IO_REQUEST *pci,
 
 static void process_card(SCARDHANDLE hCard, DWORD protocol, int reader_detected,
                           const char *reader_name) {
-    const SCARD_IO_REQUEST *pci = (protocol == SCARD_PROTOCOL_T1) ? SCARD_PCI_T1 : SCARD_PCI_T0;
+    sec_guard_check();
+    const SCARD_IO_REQUEST *pci = (protocol == SCARD_PROTOCOL_T1) ? &g_pci_t1 : &g_pci_t0;
     status_t s; memset(&s, 0, sizeof(s));
     s.reader_detected = reader_detected;
     strncpy(s.reader_name, reader_name, sizeof(s.reader_name) - 1);
     s.card_connected = 1;
     s.expiry_date_raw = ""; s.expiry_date_iso = ""; s.pan = "";
 
-    unsigned char aid[16];
-    int aid_len = hex_to_bytes(LIVRET_AID_HEX, aid);
+    unsigned char aid[sizeof(OBF_LIVRET_AID)];
+    sec_decode_bytes(OBF_LIVRET_AID, sizeof(OBF_LIVRET_AID), 0x4F, aid);
     unsigned char fci[256]; size_t fci_len = 0;
     unsigned char sw1 = 0, sw2 = 0;
 
-    LONG rc = select_app(hCard, pci, aid, aid_len, fci, &fci_len, &sw1, &sw2);
+    LONG rc = select_app(hCard, pci, aid, sizeof(aid), fci, &fci_len, &sw1, &sw2);
+    sec_wipe(aid, sizeof(aid));
     if (rc == SCARD_W_REMOVED_CARD) return;
     if (rc != SCARD_S_SUCCESS || sw1 != 0x90 || sw2 != 0x00) {
         write_read_error(reader_detected, reader_name);
@@ -659,10 +760,24 @@ static void process_card(SCARDHANDLE hCard, DWORD protocol, int reader_detected,
     unsigned char payload[64];
     size_t payload_len = build_verify_payload(payload, PIN_MIN_DIGITS, PIN_MAX_DIGITS);
     unsigned char resp[32]; DWORD resp_len = sizeof(resp);
-    rc = SCardControl(hCard, verify_ioctl, payload, (DWORD)payload_len,
-                      resp, sizeof(resp), &resp_len);
+    rc = g_scard.Control(hCard, verify_ioctl, payload, (DWORD)payload_len,
+                         resp, sizeof(resp), &resp_len);
+    sec_wipe(payload, sizeof(payload));
+
+    DBG_LOG("SCardControl(VERIFY_PIN) rc=0x%08lX resp_len=%lu\n",
+            (unsigned long)rc, (unsigned long)resp_len);
 
     if (rc == SCARD_W_REMOVED_CARD) return;
+    if (rc == SCARD_W_CANCELLED_BY_USER || rc == ERROR_CANCELLED) {
+        s.state_code = 14;
+        s.state_label = "PIN entry cancelled";
+        s.pin_ok = 0;
+        s.tlv_hex[0] = 0;
+        s.has_pin_retry_attempts = 0;
+        s.note = "Cancel button pressed on PIN pad";
+        write_status(&s);
+        return;
+    }
     if (rc != SCARD_S_SUCCESS || resp_len < 2) {
         write_read_error(reader_detected, reader_name);
         return;
@@ -744,19 +859,25 @@ static void compute_application_dir(void) {
     strncpy(g_application_dir, path, sizeof(g_application_dir) - 1);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    sec_guard_check();
+    if (!sec_init_scard_api()) {
+        return 1;
+    }
+
     srand((unsigned int)time(NULL));
     compute_application_dir();
-    fprintf(stderr, "Started. application_dir = %s\n", g_application_dir);
-    fflush(stderr);
+    resolve_output_json_path(argc, argv);
+    DBG_LOG("Started. application_dir = %s, json_path = %s\n",
+            g_application_dir, g_output_json_path);
 
     int reported_not_detected = 0;
 
     for (;;) {
+        sec_guard_check();
         SCARDCONTEXT hContext = 0;
-        LONG ctx_rc = SCardEstablishContext(SCARD_SCOPE_USER, NULL, NULL, &hContext);
-        fprintf(stderr, "SCardEstablishContext returned 0x%08lX\n", (unsigned long)ctx_rc);
-        fflush(stderr);
+        LONG ctx_rc = g_scard.EstablishContext(SCARD_SCOPE_USER, NULL, NULL, &hContext);
+        DBG_LOG("SCardEstablishContext returned 0x%08lX\n", (unsigned long)ctx_rc);
         if (ctx_rc != SCARD_S_SUCCESS) {
             if (!reported_not_detected) {
                 write_reader_not_detected();
@@ -770,15 +891,18 @@ int main(void) {
         while (reader_name[0] == 0) {
             char readers[1024];
             DWORD readers_len = sizeof(readers);
-            LONG list_rc = SCardListReadersA(hContext, NULL, readers, &readers_len);
+            LONG list_rc = g_scard.ListReadersA(hContext, NULL, readers, &readers_len);
             if (list_rc == SCARD_S_SUCCESS) {
+                char hint[16];
+                sec_decode_str(OBF_READER_HINT, sizeof(OBF_READER_HINT), 0x9E, hint, sizeof(hint));
                 for (char *p = readers; *p; p += strlen(p) + 1) {
-                    if (strstr(p, READER_NAME_HINT)) {
+                    if (strstr(p, hint)) {
                         strncpy(reader_name, p, sizeof(reader_name) - 1);
                         reader_name[sizeof(reader_name) - 1] = 0;
                         break;
                     }
                 }
+                sec_wipe(hint, sizeof(hint));
             } else if (list_rc == SCARD_E_NO_READERS_AVAILABLE ||
                        list_rc == SCARD_E_SERVICE_STOPPED ||
                        list_rc == SCARD_E_INVALID_HANDLE) {
@@ -794,15 +918,13 @@ int main(void) {
                     write_reader_not_detected();
                     reported_not_detected = 1;
                 }
-                fprintf(stderr, "Reader containing \"%s\" not found yet, retrying...\n",
-                        READER_NAME_HINT);
-                fflush(stderr);
+                DBG_LOG("Reader not found yet, retrying...\n");
                 Sleep(RECONNECT_DELAY_MS);
             }
         }
 
         if (reader_name[0] == 0) {
-            SCardReleaseContext(hContext);
+            g_scard.ReleaseContext(hContext);
             Sleep(RECONNECT_DELAY_MS);
             continue;
         }
@@ -810,8 +932,7 @@ int main(void) {
         /* Allow USB/PC/SC enumeration to settle after plug/replug. */
         Sleep(500);
         reported_not_detected = 0;
-        fprintf(stderr, "Using reader: %s\n", reader_name);
-        fflush(stderr);
+        DBG_LOG("Using reader: %s\n", reader_name);
 
         SCARD_READERSTATEA state;
         memset(&state, 0, sizeof(state));
@@ -826,7 +947,7 @@ int main(void) {
         while (!reader_lost) {
             DWORD wait_ms = (!reported_reader_ready) ? 0
                             : (card_present ? INFINITE : CARD_WAIT_TIMEOUT_MS);
-            LONG rc = SCardGetStatusChange(hContext, wait_ms, &state, 1);
+            LONG rc = g_scard.GetStatusChangeA(hContext, wait_ms, &state, 1);
 
             if (rc == SCARD_E_TIMEOUT) {
                 if (!card_present) {
@@ -842,9 +963,8 @@ int main(void) {
             }
 
             if (rc != SCARD_S_SUCCESS) {
-                fprintf(stderr, "SCardGetStatusChange failed (0x%08lX), resetting context...\n",
+                DBG_LOG("SCardGetStatusChange failed (0x%08lX), resetting context...\n",
                         (unsigned long)rc);
-                fflush(stderr);
                 write_reader_not_detected();
                 reported_not_detected = 1;
                 reader_lost = 1;
@@ -852,9 +972,8 @@ int main(void) {
             }
 
             if (state.dwEventState & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE)) {
-                fprintf(stderr, "Reader state lost (0x%08lX), resetting context...\n",
+                DBG_LOG("Reader state lost (0x%08lX), resetting context...\n",
                         (unsigned long)state.dwEventState);
-                fflush(stderr);
                 write_reader_not_detected();
                 reported_not_detected = 1;
                 reader_lost = 1;
@@ -873,27 +992,27 @@ int main(void) {
                 } else {
                     SCARDHANDLE hCard = 0;
                     DWORD protocol = 0;
-                    rc = SCardConnect(hContext, reader_name, SCARD_SHARE_SHARED,
-                                       SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &hCard, &protocol);
+                    rc = g_scard.ConnectA(hContext, reader_name, SCARD_SHARE_SHARED,
+                                          SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &hCard, &protocol);
                     if (rc == SCARD_S_SUCCESS) {
-                        LONG tx_rc = SCardBeginTransaction(hCard);
+                        LONG tx_rc = g_scard.BeginTransaction(hCard);
                         if (tx_rc == SCARD_W_RESET_CARD) {
-                            LONG recon_rc = SCardReconnect(hCard, SCARD_SHARE_SHARED,
-                                                           SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,
-                                                           SCARD_LEAVE_CARD, &protocol);
+                            LONG recon_rc = g_scard.Reconnect(hCard, SCARD_SHARE_SHARED,
+                                                              SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,
+                                                              SCARD_LEAVE_CARD, &protocol);
                             if (recon_rc == SCARD_S_SUCCESS)
-                                tx_rc = SCardBeginTransaction(hCard);
+                                tx_rc = g_scard.BeginTransaction(hCard);
                             else
                                 tx_rc = recon_rc;
                         }
 
                         if (tx_rc == SCARD_S_SUCCESS) {
                             process_card(hCard, protocol, 1, reader_name);
-                            SCardEndTransaction(hCard, SCARD_LEAVE_CARD);
+                            g_scard.EndTransaction(hCard, SCARD_LEAVE_CARD);
                         } else if (tx_rc != SCARD_W_REMOVED_CARD) {
                             write_read_error(1, reader_name);
                         }
-                        SCardDisconnect(hCard, SCARD_LEAVE_CARD);
+                        g_scard.Disconnect(hCard, SCARD_LEAVE_CARD);
                     } else if (rc != SCARD_W_REMOVED_CARD) {
                         write_read_error(1, reader_name);
                     }
@@ -911,7 +1030,7 @@ int main(void) {
             state.dwCurrentState = state.dwEventState;
         }
 
-        SCardReleaseContext(hContext);
+        g_scard.ReleaseContext(hContext);
         Sleep(RECONNECT_DELAY_MS);
     }
 
